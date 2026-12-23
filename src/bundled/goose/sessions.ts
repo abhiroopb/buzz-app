@@ -8,6 +8,8 @@ import {
 import type { AgentProtection } from "../../features/agent-protection/service";
 import { nativeProtectionBridge } from "../../features/agent-protection/native-bridge";
 import { GooseProcess, type GooseHost, type ServeMcp } from "./goose";
+import { nativePrint } from "./mcp-print";
+import { reportReplies } from "./usage";
 import type {
   SavedConversation,
   SessionStore,
@@ -33,6 +35,7 @@ export class AgentProcess {
   /** Every start whose process has not exited, even when its start failed
    * or a newer one replaced it, so `shutdown` stops each. */
   private readonly starts = new Set<Start>();
+  private refreshing: Promise<void> | undefined;
   constructor(
     private readonly host: GooseHost,
     /** Starts a session's MCP server for its agent's tools. */
@@ -40,10 +43,11 @@ export class AgentProcess {
     private readonly protection?: AgentProtection,
     /** The agent as its latest delivery named it, once known. */
     private readonly agent: () =>
-      | Readonly<{ pubkey: string; relay: string }>
+      | Readonly<{ key: string; pubkey: string; relay: string }>
       | undefined = () => undefined,
     /** The context size, in tokens, its sessions compact at. */
     private readonly compactAt: () => number | undefined = () => undefined,
+    private readonly voiceEnabled: () => boolean = () => false,
   ) {}
 
   /** The running process. One that failed to start is started again on the
@@ -54,6 +58,7 @@ export class AgentProcess {
     drained: (process: GooseProcess) => boolean = () => false,
   ): Promise<GooseProcess> {
     this.protection?.assertAvailable();
+    if (this.refreshing) return this.refreshing.then(() => this.get(drained));
     const limit = this.compactAt();
     if (this.current && limit === this.current.limit) return this.current.ready;
     const previous = this.current;
@@ -66,9 +71,11 @@ export class AgentProcess {
             .catch(() => undefined)
         : undefined;
     const agent = this.agent();
+    const halt = new AbortController();
     const start: Start = {
       limit,
       previous,
+      halt,
       ready: (async () => {
         await stopped;
         const bridge =
@@ -84,6 +91,9 @@ export class AgentProcess {
               ...(limit && { compactAt: limit }),
               cwd: await this.host.resolveDirectory("~"),
               serve: this.serve,
+              // A session opens in it for a turn, so it may make room.
+              makeRoom: { signal: halt.signal },
+              env: { GOOSE_LIVE_VOICE_ENABLED: String(this.voiceEnabled()) },
               onProcess: (goose) => {
                 start.process = goose;
               },
@@ -96,6 +106,7 @@ export class AgentProcess {
                 protected: true,
                 env: {
                   ...bridge.env,
+                  GOOSE_LIVE_VOICE_ENABLED: String(this.voiceEnabled()),
                   BASH_ENV: null,
                   ENV: null,
                   DYLD_INSERT_LIBRARIES: null,
@@ -108,6 +119,7 @@ export class AgentProcess {
             },
           );
           void goose.exited.finally(() => bridge?.close());
+          if (agent) reportReplies(goose, agent.key);
           return goose;
         } catch (error) {
           await bridge?.close();
@@ -127,6 +139,8 @@ export class AgentProcess {
     void start.ready.then(
       (goose) => {
         delete start.previous;
+        // Listed as it starts, before any session opens in it.
+        if (!this.protection) start.native = nativePrint(goose);
         return goose.exited.then(forget);
       },
       () => (start.process ? start.process.exited.then(forget) : forget()),
@@ -134,6 +148,24 @@ export class AgentProcess {
     this.starts.add(start);
     this.current = start;
     return start.ready;
+  }
+  /** Retires the launch environment. New sessions wait for the old process
+   * to exit; a failed shutdown refuses admission until refresh is retried. */
+  refresh() {
+    const refreshing = this.shutdown();
+    this.refreshing = refreshing;
+    void refreshing.then(
+      () => {
+        if (this.refreshing === refreshing) this.refreshing = undefined;
+      },
+      () => undefined,
+    );
+  }
+  /** What each running process loaded of goose's own extensions. */
+  natives(): readonly Promise<readonly unknown[] | undefined>[] {
+    return [...this.starts].flatMap((start) =>
+      start.native && start.process?.running ? [start.native] : [],
+    );
   }
   /** Stops it, failing every session in it. */
   stop() {
@@ -145,6 +177,7 @@ export class AgentProcess {
   async shutdown() {
     await Promise.all(
       [...this.starts].map(async (start) => {
+        start.halt.abort(new Error("goose was stopped"));
         await start.ready.catch(() => undefined);
         await start.process?.kill();
         await start.process?.exited;
@@ -159,7 +192,12 @@ type Start = {
   ready: Promise<GooseProcess>;
   limit: number | undefined;
   previous?: Start | undefined;
+  /** Aborted once it is stopped, so a start still waiting for room stops. */
+  halt: AbortController;
   process?: GooseProcess;
+  /** goose's own extensions as it loaded them when it started; never
+   * replaced, however many sessions open in it. */
+  native?: Promise<readonly unknown[] | undefined>;
 };
 
 export type SessionsOptions = Omit<AcpSessionsOptions, "label">;

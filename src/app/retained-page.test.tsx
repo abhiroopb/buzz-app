@@ -15,6 +15,7 @@ const page = vi.hoisted(() => ({
   answer: true,
   gate: true as boolean | "pending",
   listeners: new Set<() => void>(),
+  ensure: undefined as (() => (() => void) | undefined) | undefined,
   // The request the page last received, as the page itself holds it.
   navigation: undefined as PageNavigation | undefined,
 }));
@@ -58,7 +59,7 @@ vi.mock("../bundled", () => ({
                 page.listeners.add(listener);
                 return () => page.listeners.delete(listener);
               },
-              ensure: () => () => {},
+              ensure: () => page.ensure?.() ?? (() => {}),
             },
             component: () => <p>Gated controls</p>,
           });
@@ -83,6 +84,7 @@ vi.mock("../bundled", () => ({
 beforeEach(() => {
   page.answer = true;
   page.gate = true;
+  page.ensure = undefined;
   page.navigation = undefined;
   vi.stubGlobal("matchMedia", (media: string) => ({
     media,
@@ -158,6 +160,28 @@ function recordFrames() {
     return added;
   };
 }
+
+it("opens a ready page when Strict Mode replays the first presentation", async () => {
+  const current = createServices();
+  services = current;
+  await waitFor(() => {
+    expect(current.plugins.startup()).toBe("ready");
+    expect(
+      current.pages.snapshot().some(({ key }) => key === "test.held/held"),
+    ).toBe(true);
+  });
+  void current.navigation.open({
+    version: 1,
+    kind: "page",
+    pluginId: "test.held",
+    pageId: "held",
+  });
+  render(<App services={current} />, { reactStrictMode: true });
+  expect(await screen.findByText("Held content")).toBeVisible();
+  await waitFor(() =>
+    expect(current.navigation.snapshot().status).toBe("opened"),
+  );
+});
 
 it("keeps a shown page on screen when a background reopen times out", async () => {
   const current = start();
@@ -478,4 +502,64 @@ it("hands a page its request without rendering the shell again", async () => {
   expect(page.navigation?.entryId).toBe(current.navigation.snapshot().entry.id);
   // The shell renders once for the visit; the request reaches only the page.
   expect(shell.renders).toBe(1);
+});
+
+it("keeps a deep-linked plugin card visible on readiness and recovers a failed card when switching built-in sections", async () => {
+  let retainers = 0;
+  let allowRecovery = false;
+  page.gate = "pending";
+  page.ensure = () => {
+    const freshDemand = retainers === 0;
+    retainers++;
+    if (freshDemand && page.gate === true) setGate("pending");
+    if (allowRecovery && page.gate === false) setGate(true);
+    return () => {
+      retainers--;
+    };
+  };
+  const current = start({
+    version: 1,
+    kind: "settings",
+    section: "test.held/gate",
+  });
+  expect(await screen.findByRole("dialog", { name: "Settings" })).toBeVisible();
+  expect(screen.queryByText("Gated controls")).toBeNull();
+  // Becoming visible on the same attempt must keep demand active instead of
+  // dropping to zero and restarting the pending check.
+  act(() => setGate(true));
+  expect(await screen.findByText("Gated controls")).toBeVisible();
+  await waitFor(() =>
+    expect(current.navigation.snapshot().status).toBe("opened"),
+  );
+  expect(screen.getByText("Gated controls")).toBeVisible();
+
+  // Switching between built-in sections retries a failed permission check so
+  // the gated card returns to Settings navigation.
+  act(() => setGate(false));
+  act(
+    () =>
+      void current.navigation.open({
+        version: 1,
+        kind: "settings",
+        section: "appearance",
+      }),
+  );
+  await waitFor(() =>
+    expect(current.navigation.snapshot().status).toBe("opened"),
+  );
+  expect(screen.queryByRole("button", { name: "Gated" })).toBeNull();
+
+  allowRecovery = true;
+  act(
+    () =>
+      void current.navigation.open({
+        version: 1,
+        kind: "settings",
+        section: "notifications",
+      }),
+  );
+  await waitFor(() =>
+    expect(current.navigation.snapshot().status).toBe("opened"),
+  );
+  expect(await screen.findByRole("button", { name: "Gated" })).toBeVisible();
 });

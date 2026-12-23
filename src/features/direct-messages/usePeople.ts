@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RelaySession } from "../relay/session";
 import type { Profile } from "../relay/contracts";
 import { peopleOrder } from "../profiles/people-order";
-import { matchPerson } from "../search/person-match";
+import { matchTier, normalizeName, peopleSearch } from "../search/person-match";
+import { searchedNames, subscribeLookups } from "../profiles/useVerifiedNames";
 import { typedPublicKey } from "../../shared/identity/public-key";
 import {
   searchDebounce,
@@ -47,11 +48,15 @@ function empty(session: RelaySession, query: string): PeopleState {
     error: "",
   };
 }
-function matching(people: Recipient[], query: string) {
+function matching(session: RelaySession, people: Recipient[], query: string) {
   const key = typedPublicKey(query);
+  const folded = [...normalizeName(query)];
   return people.filter(
     (person) =>
-      matchPerson(person.name, query) !== undefined || person.pubkey === key,
+      person.pubkey === key ||
+      searchedNames(session.profiles, person).some(
+        (name) => matchTier(name, folded, peopleSearch) !== undefined,
+      ),
   );
 }
 export function usePeople(session: RelaySession, query: string) {
@@ -70,8 +75,12 @@ export function usePeople(session: RelaySession, query: string) {
     // a reopened picker searches again for people added since.
     const exhausted = (entry?: PeopleState) =>
       entry?.hasMore === false && entry.visit === visit;
-    // Text too short to search shows only people already read.
-    const complete = exhausted(cache.get("")) || !searchable(query);
+    // Text too short to search shows only people already read. Browsing reads
+    // profiles only, so where the community verifies people, a person with no
+    // profile is still found only by searching.
+    const complete =
+      !searchable(query) ||
+      (exhausted(cache.get("")) && !session.profiles.verifiedAuthority?.());
     const resumed = cached?.hasMore || exhausted(cached) ? cached : undefined;
     const known = new Map(
       [...cache.values()]
@@ -80,7 +89,9 @@ export function usePeople(session: RelaySession, query: string) {
     );
     return {
       ...(resumed ?? empty(session, query)),
-      people: matching([...known.values()], query).sort(peopleOrder(query)),
+      people: matching(session, [...known.values()], query).sort(
+        peopleOrder(query),
+      ),
       loading: !complete && (resumed?.loading ?? true),
       hasMore: !complete && (resumed?.hasMore ?? true),
     };
@@ -117,11 +128,15 @@ export function usePeople(session: RelaySession, query: string) {
           loading: false,
           error: "",
           visit,
+          // Earlier rows are matched again: a newer shared head may have
+          // replaced the names that found them.
           people: [
             ...new Map(
               [
-                ...owned.people,
-                ...matching(result.people, query).sort(peopleOrder(query)),
+                ...matching(session, owned.people, query),
+                ...matching(session, result.people, query).sort(
+                  peopleOrder(query),
+                ),
               ].map((person) => [person.pubkey, person]),
             ).values(),
           ],
@@ -178,6 +193,36 @@ export function usePeople(session: RelaySession, query: string) {
       owned.controller.abort();
     };
   }, [load, query, initial]);
+  // A newer shared head or lookup drops shown rows only its replaced names
+  // matched.
+  useEffect(() => {
+    if (!query.trim()) return;
+    let seen = session.profiles.verifiedRevision?.() ?? 0;
+    const recheck = () => {
+      const owned = request.current;
+      if (!owned) return;
+      owned.people = matching(session, owned.people, query);
+      setState((current) => {
+        if (current.session !== session || current.query !== query)
+          return current;
+        const people = matching(session, current.people, query);
+        return people.length === current.people.length
+          ? current
+          : { ...current, people };
+      });
+    };
+    const stopProfiles = session.profiles.subscribe(() => {
+      const revision = session.profiles.verifiedRevision?.() ?? 0;
+      if (revision === seen) return;
+      seen = revision;
+      recheck();
+    });
+    const stopLookups = subscribeLookups(recheck);
+    return () => {
+      stopProfiles();
+      stopLookups();
+    };
+  }, [session, query]);
   useEffect(() => {
     if (
       state.session !== session ||

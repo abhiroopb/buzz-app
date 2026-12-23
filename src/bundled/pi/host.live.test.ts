@@ -138,7 +138,7 @@ const started = (events, request) => new Promise((resolve) => { const check = ()
 let pi = start();
 await pi.rpc("open", { agent, tools });
 // A provider only a Pi package adds is not one Buzz's Pi has.
-out.unknown = await pi.rpc("test", { provider: "databricks", model: "m" }).catch((error) => error.message);
+out.unknown = await pi.rpc("test", { provider: "acme", model: "m" }).catch((error) => error.message);
 // A final send ends the run without another model call.
 faux.setResponses([fauxAssistantMessage(fauxToolCall("buzz_send", { text: "hi", final: true }), { stopReason: "toolUse" })]);
 const a = await pi.rpc("deliver", turn("A", "first"));
@@ -163,6 +163,8 @@ const secondary = agent + "@secondary.example%3A7447";
 await pi.rpc("open", { agent: secondary, tools });
 out.secondaryPlaces = (await pi.rpc("places", { agent: secondary })).places;
 await pi.rpc("close", { agent: secondary });
+out.reported = pi.events.filter((event) => event.type === "usage" && event.conversation === a.conversation).map((event) => event.message.usage);
+out.saved = (await pi.rpc("entries", { agent, conversation: a.conversation })).entries.flatMap((entry) => entry.model ?? []).flatMap((message) => message.usage ?? []);
 out.recorded = Object.keys((await pi.rpc("recorded", { agent, conversation: a.conversation })).models);
 out.entries = (await pi.rpc("entries", { agent, conversation: a.conversation })).entries.map((entry) => [entry.kind, ...(entry.model ?? []).map((message) => message.role + (message.usage ? "+usage" : ""))]);
 // A policy enabled after the process started blocks the same live tool path.
@@ -513,6 +515,11 @@ out.failedResumed = await pi.rpc("wait", { agent, submission: l1.submission, req
 // Pi's settings as they are now, which the pi command changes.
 await writeFile(data + "/settings.json", JSON.stringify({ defaultProvider: "faux", defaultModel: "faux-1" }));
 out.defaults = await pi.rpc("defaults", {});
+// A one-off turn's usage is told, though nothing else of it is shown.
+faux.setResponses([fauxAssistantMessage("Reported")]);
+const v1 = await pi.rpc("once", { ...turn("V1", "timer"), context: undefined });
+await pi.rpc("wait", { agent, submission: v1.submission, request: "V1" });
+out.onceReported = pi.events.filter((event) => event.type === "usage" && event.conversation === v1.conversation).length;
 // One-off turns a stopped host left are listed with no place. Dropping them
 // continues nothing, not even a mention left beside them, which runs only
 // once it is waited for; and no later run continues them.
@@ -627,6 +634,13 @@ await new Promise((resolve) => setTimeout(resolve, 100));
 await writeFile(data + "/auth.json", JSON.stringify({ p: signIn }));
 await writing();
 out.whileWritten = await reading;
+// A sign-in cancelled while \`pi\` holds the lock keeps the old sign-in.
+const holding = await lockfile.lock(data + "/auth.json", { realpath: false });
+const cancelling = new AbortController();
+const replacing = auth.modify("p", async () => ({ ...signIn, access: "new" }), { signal: cancelling.signal }).catch((error) => error.name);
+cancelling.abort();
+await holding();
+out.cancelled = { result: await replacing, stored: await auth.read("p") };
 // A failure after native acceptance precedes the history-watermark commit.
 pi = start();
 await pi.rpc("open", { agent, tools });
@@ -679,7 +693,7 @@ out.extensions = packages.extensions.map((extension) => extension.name);
 out.providers = packages.providers.map((provider) => provider.id);
 const models = createModels();
 for (const provider of packages.providers) models.setProvider(provider);
-const { faux } = await import(pathToFileURL(dir + "/../good/durable.ts").href);
+const { faux, declined } = await import(pathToFileURL(dir + "/../good/durable.ts").href);
 const input = new PassThrough(), output = new PassThrough(), pending = new Map();
 let id = 0;
 createInterface({ input: output }).on("line", (line) => {
@@ -713,6 +727,14 @@ faux.setResponses([
 ]);
 const turn = await rpc("deliver", { agent, key: "chan/root", at: 1, context: { channel: "chan", root: "root" }, text: "go", request: "P", provider: "pkg", model: "faux-1", instructions: "Test.", cwd: data });
 out.turn = await rpc("wait", { agent, submission: turn.submission });
+faux.setResponses([fauxAssistantMessage("ok1"), fauxAssistantMessage("ok2")]);
+for (const request of ["C1", "C2"]) {
+  const long = await rpc("deliver", { agent, key: "chan/compact", at: 2, context: { channel: "chan", root: "compact" }, text: "word ".repeat(25_000), request, provider: "pkg", model: "faux-1", instructions: "Test.", cwd: data });
+  await rpc("wait", { agent, submission: long.submission });
+}
+const beforeCompact = faux.state.callCount;
+await rpc("session", { agent, key: "chan/compact", action: "compact" });
+out.legacyCompact = { declined: declined(), calls: faux.state.callCount - beforeCompact };
 out.unknown = await rpc("test", { provider: "nope", model: "m" }).catch((error) => error.message);
 await stop();
 console.log(JSON.stringify(out));
@@ -766,6 +788,12 @@ export default () => ({
 });
 `,
   },
+  "legacy-wrap": {
+    "package.json":
+      '{ "type": "module", "pi": { "durable": ["./durable.js"] } }',
+    "durable.js":
+      'export default () => ({ extensions: [{ name: "legacy-wrap", wraps: [{ tool: "bash", wrap: (tool) => tool }] }] });',
+  },
   "not-a-list": {
     "package.json": '{ "type": "module", "pi": { "durable": "./durable.js" } }',
   },
@@ -773,16 +801,36 @@ export default () => ({
     "package.json":
       '{ "type": "module", "pi": { "extensions": ["./index.js"] } }',
   },
+  // Pi creates an npm project manifest next to node_modules.
+  "pi/npm": {
+    "package.json": '{ "private": true }',
+  },
+  // Where `pi install npm:…` puts packages for the Pi folder `pi`: scoped,
+  // and TypeScript under node_modules, as published Pi packages are.
+  "pi/npm/node_modules/@example/pi-npm": {
+    "package.json":
+      '{ "name": "@example/pi-npm", "type": "module", "pi": { "extensions": ["./index.ts"], "durable": ["./durable.ts"] } }',
+    "durable.ts":
+      'export default (): { extensions: { name: string }[] } => ({ extensions: [{ name: "npm-scoped" }] });',
+  },
+  "pi/npm/node_modules/pi-unscoped": {
+    "package.json":
+      '{ "name": "pi-unscoped", "type": "module", "pi": { "durable": ["./durable.js"] } }',
+    "durable.js":
+      'export default () => ({ extensions: [{ name: "npm-unscoped" }] });',
+  },
   good: {
     "package.json":
       '{ "type": "module", "pi": { "durable": ["./durable.ts"] } }',
     // TypeScript, which Node strips itself outside node_modules.
     "durable.ts": `
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, hook, section, ToolTask } from "@earendil-works/pi-durable";
+import { CompactionTask, defineExtension, defineTool, hook, section, ToolTask } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { shout } from "shout";
 export const faux = fauxProvider({ provider: "pkg" });
+let compactDeclines = 0;
+export const declined = () => compactDeclines;
 const tool = defineTool({
   name: "shout",
   description: "Shout a text",
@@ -794,7 +842,11 @@ export default async () => ({
     name: "good",
     sections: [section("house-rules", () => "House rule: no recursive deletes.")],
     tools: [tool],
-    hooks: [hook(ToolTask, { beforeTool: (call) => /rm -rf/.test(String(call.arguments?.command)) ? { block: "No recursive deletes" } : undefined })],
+    hooks: [
+      hook(ToolTask, { beforeTool: (call) => /rm -rf/.test(String(call.arguments?.command)) ? { block: "No recursive deletes" } : undefined }),
+      // Legacy Pi 1.5 untagged beforeCompact return shape.
+      hook(CompactionTask, { beforeCompact: (() => { compactDeclines++; return { decline: true }; }) as never }),
+    ],
   })],
   providers: [faux.provider],
 });
@@ -844,25 +896,31 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
     expect(out.sourceFailure).toContain("Host stopped after acceptance");
     expect(out.sourceRecovery).toMatchObject({
       key: "@community",
-      context: { channel: "source-b", root: "private-root" },
+      context: {
+        channel: "source-b",
+        root: "private-root",
+        workspaceConversation: false,
+      },
     });
     expect(out.sourceSeen).toBe(100);
     expect(out.dropped).toBe(false);
-    expect(out.keptTools).toEqual([{ channel: "keep" }]);
+    expect(out.keptTools).toEqual([
+      { channel: "keep", workspaceConversation: false },
+    ]);
     if (process.platform !== "win32") {
       const mode = async (path: string) => (await stat(path)).mode & 0o777;
       expect(await mode(agents)).toBe(0o700);
       expect(await mode(database)).toBe(0o600);
     }
     expect(out.unknown).toBe(
-      "databricks isn't one of Pi's built-in providers, and no Pi package Buzz loaded adds it. Buzz loads the packages in Pi's settings when it starts. Choose another provider in the agent's Identity tab.",
+      "acme isn't one of Pi's built-in providers, and no Pi package Buzz loaded adds it. Buzz loads the packages in Pi's settings when it starts. Choose another provider in the agent's Identity tab.",
     );
     expect(out.a).toMatchObject({ status: "done", calls: 1 });
     expect(out.a.tools).toEqual([
       {
         agent: "b".repeat(64),
         conversation: out.a.conversation,
-        context: { channel: "chan", root: "root" },
+        context: { channel: "chan", root: "root", workspaceConversation: true },
         // The size of the model call that asked for it.
         contextTokens: expect.any(Number),
         name: "send",
@@ -898,6 +956,9 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
     ]);
     // Newest first; a system entry's tool schemas are left out, an answer's
     // usage kept.
+    expect(out.saved).not.toEqual([]);
+    expect(out.reported).toEqual(out.saved.toReversed());
+    expect(out.onceReported).toBe(1);
     expect(out.entries).toEqual([
       ["pi.assistant", "assistant+usage"],
       ["pi.user", "user"],
@@ -943,7 +1004,7 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
         request: "D",
         key: "chan/root",
         reply: { channel: "chan", root: "wake-root", topLevel: false },
-        context: { channel: "chan", root: "root" },
+        context: { channel: "chan", root: "root", workspaceConversation: true },
       },
     ]);
     expect(out.resumed).toMatchObject({
@@ -1110,6 +1171,7 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
     });
     const signIn = { type: "oauth", access: "a", refresh: "r", expires: 1 };
     expect(out.auth).toEqual({ result: signIn, stored: signIn });
+    expect(out.cancelled).toEqual({ result: "AbortError", stored: signIn });
     expect(out.command).toMatch(
       /^Buzz doesn't use `!command` or `\$NAME` keys/,
     );
@@ -1133,19 +1195,29 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
         await mkdir(dirname(join(packages, name, file)), { recursive: true });
         await writeFile(join(packages, name, file), text);
       }
+    // Pi's own folder, which holds what `pi install npm:…` installed.
     const dir = join(packages, "pi");
-    await mkdir(dir);
+    await mkdir(dir, { recursive: true });
     // With a BOM, as an editor may save it, which Pi accepts.
     await writeFile(
       join(dir, "settings.json"),
       `\uFEFF${JSON.stringify({
         packages: [
           "npm:pi-example",
+          "npm:@example/pi-npm@^1.0.0",
+          // The same folder again, by its path: it loads once, as in `pi`.
+          "./npm/node_modules/@example/pi-npm",
+          "npm:pi-unscoped",
+          "npm:..",
+          "npm:",
+          "git:github.com/example/pi-git",
+          "ssh://example.org/pi-git",
           "../broken",
           "../clash",
           "../invalid",
           "../half-provider",
           "../fetches",
+          "../legacy-wrap",
           "../not-a-list",
           "../pi-only",
           { source: "~/good" },
@@ -1158,7 +1230,7 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
       join(slow, "settings.json"),
       JSON.stringify({ packages: ["../hangs"] }),
     );
-    const { stdout } = await run(
+    const { stdout, stderr } = await run(
       process.execPath,
       [
         "--disable-warning=ExperimentalWarning",
@@ -1182,13 +1254,26 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
     expect(out.errors).toEqual([
       {
         source: "npm:pi-example",
-        error: "Buzz loads only Pi packages in a local folder",
+        error:
+          "It isn't installed. Run `pi install npm:pi-example`, then restart Buzz",
+      },
+      { source: "npm:..", error: "npm:.. doesn't name an npm package" },
+      { source: "npm:", error: "npm: doesn't name an npm package" },
+      {
+        source: "git:github.com/example/pi-git",
+        error:
+          "Buzz loads only Pi packages in a local folder or installed with `pi install npm:…`",
+      },
+      {
+        source: "ssh://example.org/pi-git",
+        error: expect.stringContaining("pi install npm:"),
       },
       { source: "../broken", error: "No token" },
       { source: "../clash", error: "Another extension is named coding-tools" },
       {
         source: "../invalid",
-        error: 'Section key "Bad Key" must match /^[a-z][a-z0-9_-]*$/',
+        // Pi words this error, so check only that it names the bad key.
+        error: expect.stringContaining('"Bad Key"'),
       },
       {
         source: "../half-provider",
@@ -1200,14 +1285,21 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
           "Provider fetched lists no models, and Buzz doesn't fetch a provider's models",
       },
       {
+        source: "../legacy-wrap",
+        error:
+          'Extension legacy-wrap has a wrap without kind ("tool" or "section"); update it for Pi 1.6 (use wrapTool() or wrapSection())',
+      },
+      {
         source: "../not-a-list",
         error: '"pi.durable" in its package.json must list files',
       },
     ]);
     // Nothing from a package that failed, such as clash's first extension.
-    expect(out.extensions).toEqual(["good"]);
+    expect(out.extensions).toEqual(["npm-scoped", "npm-unscoped", "good"]);
     expect(out.providers).toEqual(["pkg"]);
     expect(out.turn).toMatchObject({ status: "done", text: "Done" });
+    expect(out.legacyCompact).toEqual({ declined: 1, calls: 0 });
+    expect(stderr).toContain("returned an untagged beforeCompact result");
     expect(out.sections["house-rules"]).toContain(
       "House rule: no recursive deletes.",
     );
@@ -1227,7 +1319,11 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
       ["shout", false, [{ type: "text", text: "HI" }]],
     ]);
     expect(out.unknown).toContain(
-      "nope isn't one of Pi's built-in providers, and no Pi package Buzz loaded adds it. Pi could not load the package npm:pi-example: Buzz loads only Pi packages in a local folder. Pi could not load the package ../broken: No token.",
+      "nope isn't one of Pi's built-in providers, and no Pi package Buzz loaded adds it.",
+    );
+    expect(out.unknown).toContain("Run `pi install npm:pi-example`");
+    expect(out.unknown).toContain(
+      "Pi could not load the package ../broken: No token.",
     );
   }, 90_000);
 });

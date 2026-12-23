@@ -1,4 +1,4 @@
-import { plainText } from "../../features/notifications/content";
+import { plainText } from "../../features/markdown/plain-text";
 import { workflowOwner } from "../../features/relay/workflow-attribution";
 import {
   useCallback,
@@ -8,17 +8,18 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import {
-  messageSearchable,
-  searchDebounce,
-} from "../../shared/search-debounce";
+import { prefixSearchable, searchDebounce } from "../../shared/search-debounce";
 import { objectBody } from "../../features/relay/body";
-import { threadReference } from "../../features/relay/thread-reference";
+import {
+  sentFromThread,
+  threadReference,
+} from "../../features/relay/thread-reference";
 import { imetaAttachmentUrls } from "../../features/relay/fold";
 import { projectMarkdownAttachments } from "../../features/relay/message-content";
 import type { PreviewMentions } from "../../features/messages/PreviewText";
+import { readTeamMentions } from "../../features/relay/team-mentions";
 import type { RelaySession } from "../../features/relay/session";
-import type { ReadFilter } from "../../features/relay/events";
+import type { EventData, ReadFilter } from "../../features/relay/events";
 import { ReadError } from "../../features/relay/errors";
 import type { Profile } from "../../features/relay/contracts";
 import { foldProfiles } from "../../features/relay/profiles";
@@ -35,6 +36,7 @@ import {
   normalizeFromHandle,
   normalizeInChannel,
   operatorMatches,
+  parseAuthorKindFilter,
   parseSearchOperators,
   searchTextSyntax,
 } from "./parseSearchOperators";
@@ -100,8 +102,9 @@ export function searchText(event: { kind: number; content: string }) {
 }
 
 /** An indexed event's body and signed mentions, read from its tags as a
- * message reads them: `p` recipients and two-field `mention` references. A
- * patch shows as raw text, so it binds no one. */
+ * message reads them: `p` recipients, two-field `mention` references, teams and
+ * the thread a channel copy came from. A patch shows as raw text, so it
+ * binds no one. */
 export function eventMentions(event: IndexedEvent): PreviewMentions {
   if (event.kind === 40008) return { content: eventText(event), mentions: [] };
   const keys = (pick: (tag: readonly string[]) => boolean) => [
@@ -118,11 +121,15 @@ export function eventMentions(event: IndexedEvent): PreviewMentions {
   if (!mentions.length && !mentionReferences.length)
     return { content: eventText(event), mentions };
   const { content, seams } = eventBody(event);
+  const copy = sentFromThread(event);
+  const teams = readTeamMentions(event.tags);
   return {
     content,
     mentions,
     mentionReferences,
+    ...(teams.length ? { teamMentions: teams } : {}),
     ...(seams.length ? { attachmentSeams: seams } : {}),
+    ...(copy ? { sentFromThread: copy } : {}),
   };
 }
 type Result = {
@@ -130,11 +137,65 @@ type Result = {
   messages: readonly SearchMessage[];
   error?: string;
   ambiguousAuthor?: boolean;
+  /** The one author a typed `from:` name resolved to. */
+  namedAuthor?: string;
   /** The resolved filter and the page that follows, while one may exist. */
   next?: { filter: ReadFilter; page: number };
   loadingMore?: boolean;
   moreError?: string;
 };
+
+/** Returns the single non-empty channel tag on a searchable message kind. */
+export function searchChannelId(
+  event: Pick<EventData, "kind" | "tags">,
+): string | undefined {
+  if (!SEARCH_KINDS.includes(event.kind)) return undefined;
+  let channelId: string | undefined;
+  for (const [name, value] of event.tags) {
+    if (name !== "h") continue;
+    if (channelId !== undefined || !value) return undefined;
+    channelId = value;
+  }
+  return channelId;
+}
+
+/** Converts a message event into a search row (`SearchMessage`): one of
+ * `SEARCH_KINDS` in exactly one known, non-huddle channel, else undefined.
+ * Relay hits and the device index share it. */
+export function searchMessageFromEvent(
+  session: RelaySession,
+  event: EventData,
+): SearchMessage | undefined {
+  const channelId = searchChannelId(event);
+  if (!channelId) return undefined;
+  const channel = session.channels.get?.(channelId);
+  if (!channel || channel.huddle) return undefined;
+  // Search returns original indexed events, not an auxiliary edit fold.
+  // Exact navigation owns current content/deletion checks when opened.
+  const text = searchText(event);
+  const root = threadReference(event)?.rootId;
+  const owner = workflowOwner(event, session.workflowAuthority);
+  const tagged = (name: string) =>
+    event.tags.some(([key, value]) => key === name && value === session.viewer);
+  return {
+    id: event.id,
+    channelId,
+    authorId: event.pubkey,
+    workflowOwnerId: owner,
+    // As unread counts mentions: the relay also tags a workflow's owner,
+    // whose own workflow mentions them only through its explicit targets.
+    ...(tagged("p") &&
+    (owner !== session.viewer || tagged("buzz:workflow-mention"))
+      ? { mentionsViewer: true as const }
+      : {}),
+    ...(event.kind === 40002 ? { agentEnvelope: true as const } : {}),
+    createdAt: event.created_at,
+    preview: text.replace(/\s+/g, " ").trim().slice(0, 240) || "Attachment",
+    text,
+    mentioned: eventMentions(event),
+    ...(root ? { threadRootId: root } : {}),
+  };
+}
 
 /** One relay page of hits, mapped to messages, and whether another may follow. */
 async function readPage(
@@ -158,48 +219,11 @@ async function readPage(
     { signal, priority: "foreground", fresh: true },
   );
   signal.throwIfAborted();
-  const messages = events.flatMap((event): SearchMessage[] => {
-    const destinations = event.tags.filter(([name]) => name === "h");
-    const hitChannelId = destinations[0]?.[1];
-    const hitChannel = hitChannelId && session.channels.get?.(hitChannelId);
-    if (
-      !SEARCH_KINDS.includes(event.kind) ||
-      destinations.length !== 1 ||
-      !hitChannelId ||
-      (channelId && hitChannelId !== channelId) ||
-      !hitChannel ||
-      hitChannel.huddle
-    )
-      return [];
-    // Search returns original indexed events, not an auxiliary edit fold.
-    // Exact navigation owns current content/deletion checks when opened.
-    const text = searchText(event);
-    const root = threadReference(event)?.rootId;
-    const owner = workflowOwner(event, session.workflowAuthority);
-    const tagged = (name: string) =>
-      event.tags.some(
-        ([key, value]) => key === name && value === session.viewer,
-      );
-    return [
-      {
-        id: event.id,
-        channelId: hitChannelId,
-        authorId: event.pubkey,
-        workflowOwnerId: owner,
-        // As unread counts mentions: the relay also tags a workflow's owner,
-        // whose own workflow mentions them only through its explicit targets.
-        ...(tagged("p") &&
-        (owner !== session.viewer || tagged("buzz:workflow-mention"))
-          ? { mentionsViewer: true as const }
-          : {}),
-        ...(event.kind === 40002 ? { agentEnvelope: true as const } : {}),
-        createdAt: event.created_at,
-        preview: text.replace(/\s+/g, " ").trim().slice(0, 240) || "Attachment",
-        text,
-        mentioned: eventMentions(event),
-        ...(root ? { threadRootId: root } : {}),
-      },
-    ];
+  const messages = events.flatMap((event) => {
+    const message = searchMessageFromEvent(session, event);
+    return message && (!channelId || message.channelId === channelId)
+      ? [message]
+      : [];
   });
   // The relay pages by offset, so only a full page can have a successor.
   return { messages, more: relayCount >= (filter.limit ?? PAGE_SIZE) };
@@ -264,6 +288,10 @@ export function useSearchMessages(
     !channelId;
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<Result>();
+  const authorKind =
+    parsed.from && session.searchFrom
+      ? parseAuthorKindFilter(parsed.from)
+      : undefined;
   const hasFilters =
     !!(parsed.from && normalizeFromHandle(parsed.from)) ||
     !!(parsed.in && normalizeInChannel(parsed.in)) ||
@@ -272,7 +300,7 @@ export function useSearchMessages(
   // An unfinished author token is an identity prompt, not free-text search.
   // Both from:name and from:@name take the same picker path until an exact key
   // is selected (or the token is completed with a space).
-  // `me` is the viewer, never a name to pick.
+  // `me` is the viewer and `people`/`agents` are author-kind filters, never names to pick.
   const unfinishedAuthor = operatorMatches(
     query,
     /(?:^|\s)from:(@?)([^\s]*)$/gi,
@@ -280,16 +308,23 @@ export function useSearchMessages(
   const authorPrompt =
     !!unfinishedAuthor &&
     !isHexPubkey(unfinishedAuthor[2] ?? "") &&
-    !isViewerHandle(unfinishedAuthor[2] ?? "");
+    !isViewerHandle(unfinishedAuthor[2] ?? "") &&
+    !(
+      !unfinishedAuthor[1] &&
+      session.searchFrom &&
+      parseAuthorKindFilter(unfinishedAuthor[2] ?? "")
+    );
   // A prefix search answers a short last word with no hits; a full-text
   // search needs something to find, not only exclusions.
   const textSearchable = syntax.fullText
     ? syntax.positive
-    : messageSearchable(parsed.text);
+    : prefixSearchable(parsed.text);
   const canSearch =
     !authorPrompt &&
     // A filter alone reads history; typed text is always a relay search.
-    (parsed.text ? textSearchable : hasFilters);
+    // `search_from` needs search text on the relay; without text, wait for
+    // words rather than running an unfiltered history read.
+    (parsed.text ? textSearchable : hasFilters && !authorKind);
   const newest = sort === "newest" && session.searchSort;
   // Without text the relay reads its ordinary newest-first history.
   const newestFirst = newest || !parsed.text;
@@ -319,7 +354,8 @@ export function useSearchMessages(
         if (
           !parsed.from ||
           isHexPubkey(parsed.from) ||
-          isViewerHandle(parsed.from)
+          isViewerHandle(parsed.from) ||
+          authorKind
         )
           return 0;
         const next = profiles.verifiedRevision?.() ?? 0;
@@ -338,7 +374,7 @@ export function useSearchMessages(
         return revision;
       },
     };
-  }, [session, parsed, channelId, agents]);
+  }, [session, parsed, channelId, agents, authorKind]);
   const verifiedRevision = useSyncExternalStore(
     session.profiles.subscribe,
     verification.snapshot,
@@ -398,9 +434,11 @@ export function useSearchMessages(
         messages: readonly SearchMessage[];
         next?: Result["next"];
         ambiguousAuthor?: boolean;
+        namedAuthor?: string;
       }> => {
         let author: string | undefined;
-        if (parsed.from) {
+        let namedAuthor: string | undefined;
+        if (parsed.from && !authorKind) {
           if (isHexPubkey(parsed.from)) {
             author = parsed.from.toLowerCase();
           } else if (isViewerHandle(parsed.from)) {
@@ -541,6 +579,7 @@ export function useSearchMessages(
               author = found.author;
             }
             if (!author) return { messages: [] };
+            namedAuthor = author;
           }
         }
         const filter: ReadFilter = {
@@ -552,6 +591,7 @@ export function useSearchMessages(
                   ? ("fulltext" as const)
                   : ("prefix" as const),
                 ...(newest ? { search_sort: "newest" as const } : {}),
+                ...(authorKind ? { search_from: authorKind } : {}),
               }
             : {}),
           limit: PAGE_SIZE,
@@ -587,6 +627,7 @@ export function useSearchMessages(
         // next is page n + 1.
         return {
           messages: page.messages,
+          ...(namedAuthor ? { namedAuthor } : {}),
           ...(page.more
             ? {
                 next: {
@@ -597,13 +638,14 @@ export function useSearchMessages(
             : {}),
         };
       })()
-        .then(({ messages, next, ambiguousAuthor }) => {
+        .then(({ messages, next, ambiguousAuthor, namedAuthor }) => {
           if (controller.signal.aborted) return;
           replace({
             owner,
             messages,
             ...(next ? { next } : {}),
             ...(ambiguousAuthor ? { ambiguousAuthor } : {}),
+            ...(namedAuthor ? { namedAuthor } : {}),
           });
         })
         .catch((error: unknown) => {
@@ -632,6 +674,7 @@ export function useSearchMessages(
     scopedChannelId,
     agents,
     newest,
+    authorKind,
     verification,
     firstPages,
   ]);
@@ -672,11 +715,14 @@ export function useSearchMessages(
     loading: canSearch && !unresolvedChannel && !current,
     /** The last typed word is too short to search messages. */
     tooShort:
-      !!parsed.text && !syntax.fullText && !messageSearchable(parsed.text),
+      !!parsed.text && !syntax.fullText && !prefixSearchable(parsed.text),
     /** The text only excludes words, so there is nothing to search for. */
     onlyExclusions: !!parsed.text && syntax.fullText && !syntax.positive,
+    /** `from:people` / `from:agents` filters text search only; without text, nothing is read. */
+    needsText: !!authorKind && !parsed.text,
     error: current?.error,
     ambiguousAuthor: current?.ambiguousAuthor,
+    namedAuthor: current?.namedAuthor,
     newestFirst,
     hasMore: !!current?.next,
     loadingMore: !!current?.loadingMore,

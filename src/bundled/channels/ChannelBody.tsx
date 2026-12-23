@@ -1,21 +1,44 @@
-import { memo, type ReactNode, useEffect, useId, useLayoutEffect } from "react";
+import {
+  memo,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ConversationTimeline,
   useConversation,
 } from "../../features/conversation/Conversation";
+import {
+  type ConversationWorkspaceProps,
+  WORKSPACE_BODY_RECENT_ROWS,
+} from "../../features/conversation/contracts";
 import type { ChannelTimelineProps } from "../../features/messages/ChannelTimeline";
 import type { PageNavigation } from "../../features/navigation/service";
-import { useChannelWindow } from "../../features/relay/react";
+import { useKnownAgentPubkeys } from "../../features/agents/use-known";
+import {
+  membershipRows,
+  withoutStartingAgents,
+} from "../../features/messages/membership-rows";
+import type { ChannelWindow } from "../../features/relay/contracts";
+import { useChannelWindow, useRowProfiles } from "../../features/relay/react";
 import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
 import { headRecovering } from "../../features/relay/live-recovery";
 import { clientMetrics } from "../../features/developer/client-metrics";
-import { MessageLoading } from "../../features/messages/MessageLoading";
+import {
+  MessageLoading,
+  timelineLoadingAt,
+} from "../../features/messages/MessageLoading";
 import { Button } from "../../shared/design-system/ui/Button";
 import styles from "./Channels.module.css";
 
 export const ChannelBody = memo(function ChannelBody({
   cached,
   intro,
+  body,
   trailing,
   latestRequest,
   viewer,
@@ -23,6 +46,7 @@ export const ChannelBody = memo(function ChannelBody({
   openThreadRootId,
   inlineTarget,
   marksRead,
+  offerMessageLinks,
   holding,
   onOpenThread,
   navigation,
@@ -31,6 +55,7 @@ export const ChannelBody = memo(function ChannelBody({
   onContentReady?(channelId: string): void;
   cached: boolean;
   intro?: ReactNode;
+  body?: ConversationWorkspaceProps["body"];
   trailing?: ChannelTimelineProps["trailing"];
   latestRequest?: AbortSignal | undefined;
   viewer?: string | undefined;
@@ -41,6 +66,7 @@ export const ChannelBody = memo(function ChannelBody({
   inlineTarget?: ChannelTimelineProps["inlineTarget"];
   /** False: viewing rows marks nothing read. */
   marksRead?: boolean | undefined;
+  offerMessageLinks?: boolean | undefined;
   /** Show the loading notice instead of the list, as while a message is sought. */
   holding?: boolean | undefined;
   onOpenThread?:
@@ -56,6 +82,27 @@ export const ChannelBody = memo(function ChannelBody({
   // ChannelWorkspace already keys this lifetime by viewer/scope/generation.
   const continuityKey = useId();
   const window = useChannelWindow(queries.channels, channelId);
+  const waiting = holding || (window.status !== "ready" && !window.rows.length);
+  // A cached session without saved rows waits for the connection before
+  // it can even start the head read.
+  const headLoadingAt = useRef<number>(undefined);
+  const [loadingShown, setLoadingShown] = useState(false);
+  const reading =
+    waiting &&
+    (window.status === "idle" ||
+      window.status === "loading" ||
+      window.loadingOlder ||
+      window.refreshing);
+  const loadingAt = reading
+    ? timelineLoadingAt(
+        queries.channels.windowLatencyMs?.(),
+        headLoadingAt.current,
+      )
+    : headLoadingAt.current;
+  useLayoutEffect(() => {
+    headLoadingAt.current = waiting ? loadingAt : undefined;
+    if (!waiting) setLoadingShown(false);
+  }, [waiting, loadingAt]);
   useLayoutEffect(() => {
     clientMetrics.channelMounted(channelId);
     return () => clientMetrics.channelUnmounted(channelId);
@@ -77,7 +124,7 @@ export const ChannelBody = memo(function ChannelBody({
         channelId,
         () =>
           !!document.querySelector(
-            `[data-channel-timeline="${CSS.escape(channelId)}"] [data-message-id]`,
+            `[data-channel-timeline="${CSS.escape(channelId)}"]:not([inert]) [data-message-id]`,
           ),
       );
     else if (settled) clientMetrics.channelEmpty(channelId);
@@ -101,8 +148,9 @@ export const ChannelBody = memo(function ChannelBody({
   }, [cached, navigation, window.status]);
   // While recovery retries this timeline's head read, its notice is the one
   // report, after the quiet delay; the empty timeline waits.
-  if (window.status === "error" && !window.rows.length && !headRecovers)
-    return (
+  const failure = window.status === "error" &&
+    !window.rows.length &&
+    !headRecovers && (
       <div
         className={`${styles.empty} ${styles.timelinePlaceholder}`}
         role="alert"
@@ -116,18 +164,31 @@ export const ChannelBody = memo(function ChannelBody({
         </Button>
       </div>
     );
-  if (holding || (window.status !== "ready" && !window.rows.length))
+  if (body && !holding)
+    return (
+      <>
+        <WorkspaceBody body={body} window={window} />
+        {failure}
+      </>
+    );
+  if (failure) return failure;
+  if (waiting)
     return (
       <div
         className={`${styles.empty} ${styles.timelinePlaceholder} ${styles.timelineLoading}`}
+        aria-busy="true"
         data-buzz-launch-pending={!cached ? "required" : undefined}
       >
-        <MessageLoading />
+        {(reading || loadingShown) && loadingAt !== undefined && (
+          <MessageLoading timelineAt={loadingAt} onShown={setLoadingShown} />
+        )}
       </div>
     );
   return (
     <ConversationTimeline
       continuityKey={continuityKey}
+      loadingAt={loadingAt}
+      loadingShown={loadingShown}
       intro={intro}
       trailing={trailing}
       latestRequest={latestRequest}
@@ -145,9 +206,45 @@ export const ChannelBody = memo(function ChannelBody({
       openThreadRootId={openThreadRootId}
       inlineTarget={inlineTarget}
       marksRead={marksRead}
+      offerMessageLinks={offerMessageLinks}
       navigation={navigation}
       chatPresentation={solo}
       historyControl={solo ? "scroll" : "button"}
     />
   );
 });
+
+function WorkspaceBody({
+  body,
+  window: { rows, hasMore, historyLimited },
+}: {
+  body: NonNullable<ConversationWorkspaceProps["body"]>;
+  window: ChannelWindow;
+}) {
+  const { session, ownSoloConversation } = useConversation();
+  // Eight ordinary messages already fill the preview, even if every
+  // intervening membership event is hidden or grouped with another.
+  const tail = useMemo(() => {
+    let remaining = WORKSPACE_BODY_RECENT_ROWS;
+    for (let i = rows.length - 1; i > 0; i--) {
+      if (!rows[i]?.membership && --remaining === 0) return rows.slice(i);
+    }
+    return rows;
+  }, [rows]);
+  const owner = ownSoloConversation ? session.viewer : undefined;
+  const complete = tail === rows && !hasMore && !historyLimited;
+  // Only the initial membership run can contain starting agents. Avoid
+  // subscribing a preview to profiles for the whole loaded history.
+  const initial = useMemo(() => {
+    if (!owner || !complete) return [];
+    const first = rows.findIndex((row) => !row.membership);
+    return first < 0 ? rows : rows.slice(0, first);
+  }, [owner, rows, complete]);
+  const profiles = useRowProfiles(session.profiles, initial);
+  const agents = useKnownAgentPubkeys(session, profiles);
+  const recent = useMemo(() => {
+    const visible = withoutStartingAgents(tail, owner, agents, complete);
+    return membershipRows(visible).slice(-WORKSPACE_BODY_RECENT_ROWS);
+  }, [tail, owner, agents, complete]);
+  return body(recent);
+}

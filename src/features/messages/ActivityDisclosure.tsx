@@ -1,7 +1,19 @@
-import { Children, type ReactNode, type RefObject, type Ref } from "react";
+import {
+  Children,
+  createContext,
+  type ReactNode,
+  type RefObject,
+  type Ref,
+} from "react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { CaretUpIcon } from "../../shared/design-system/icons";
 import styles from "./Messages.module.css";
+
+/** Inside an expanded activity group, whether a row shows its send time or
+ * repeats the minute of the row above it. */
+export const ExpandedActivityGroupContext = createContext<
+  false | "time" | "repeat"
+>(false);
 
 /** The conversation's existing activity disclosure, shared by history and outcomes. */
 export function ActivityDisclosure({
@@ -16,6 +28,7 @@ export function ActivityDisclosure({
   container,
   interactive = true,
   expandedSummary,
+  previewMessageId,
 }: {
   expanded: boolean;
   onToggle: () => void;
@@ -28,6 +41,9 @@ export function ActivityDisclosure({
   container?: Ref<HTMLDivElement> | undefined;
   interactive?: boolean;
   expandedSummary?: ReactNode;
+  /** The message the collapsed line stands in for, so a reader at the bottom
+   * catches up through it; expanded, that message's own row does. */
+  previewMessageId?: string | undefined;
 }) {
   return (
     <div
@@ -38,6 +54,7 @@ export function ActivityDisclosure({
       <div
         className={styles.activityGroupHeader}
         data-expanded={expanded || undefined}
+        data-preview-message-id={expanded ? undefined : previewMessageId}
       >
         <div
           className={styles.audienceRow}
@@ -87,17 +104,19 @@ export function ActivityDisclosure({
         {actions && <div hidden={!expanded}>{actions}</div>}
       </div>
       {expanded && (
-        <div
-          className={styles.containedActivityHistory}
-          data-activity-details=""
-        >
-          {Children.toArray(expandedSummary).length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              {expandedSummary}
-            </div>
-          )}
-          {children}
-        </div>
+        <ExpandedActivityGroupContext.Provider value="time">
+          <div
+            className={styles.containedActivityHistory}
+            data-activity-details=""
+          >
+            {Children.toArray(expandedSummary).length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {expandedSummary}
+              </div>
+            )}
+            {children}
+          </div>
+        </ExpandedActivityGroupContext.Provider>
       )}
     </div>
   );
