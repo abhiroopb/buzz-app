@@ -39,6 +39,29 @@ type BuzzLink =
       draft?: string;
     };
 
+/** The first value of query parameter `name`, decoded strictly.
+ * `URLSearchParams` turns a malformed escape or truncated UTF-8 into U+FFFD,
+ * so a broken value would pass validation as different text. This reads the
+ * raw query and throws `URIError` on such a value, which the caller rejects.
+ * Names are matched after decoding, as `URLSearchParams` matches them; a name
+ * that does not decode cannot be `name` and is skipped. */
+function strictQueryValue(url: URL, name: string): string | null {
+  const decode = (part: string) => decodeURIComponent(part.replace(/\+/g, " "));
+  for (const pair of url.search.slice(1).split("&")) {
+    const at = pair.indexOf("=");
+    const rawName = at === -1 ? pair : pair.slice(0, at);
+    let decodedName: string;
+    try {
+      decodedName = decode(rawName);
+    } catch {
+      continue;
+    }
+    if (decodedName === name)
+      return decode(at === -1 ? "" : pair.slice(at + 1));
+  }
+  return null;
+}
+
 /** True for any `buzz:` scheme link, regardless of case. Classification must
  * match `parseBuzzLink`, which normalizes the scheme via `URL`; a lowercase-only
  * `startsWith` check would misroute `BUZZ://…` to external handling. */
@@ -256,7 +279,7 @@ export function parseBuzzLink(href: string): BuzzLink | null {
     const threadRootId = url.searchParams.get("thread");
     // Line breaks arrive as LF, CRLF or CR; the composer keeps LF.
     const draft =
-      url.searchParams.get("draft")?.replace(/\r\n?/g, "\n") ?? null;
+      strictQueryValue(url, "draft")?.replace(/\r\n?/g, "\n") ?? null;
     if (
       !channelPattern.test(channelId) ||
       !eventPattern.test(messageId) ||

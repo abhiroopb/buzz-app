@@ -527,6 +527,21 @@ it("carries a message link's draft as plain text for the conversation it opens",
   expect(
     parseBuzzLink(`${example}&draft=${encodeURIComponent("<b>/leave</b>")}`),
   ).toMatchObject({ draft: "<b>/leave</b>" });
+  // Valid escapes keep currency and percent signs, and `+` reads as a space.
+  expect(parseBuzzLink(`${example}&draft=Price%20%E2%82%AC5`)).toMatchObject({
+    draft: "Price \u20ac5",
+  });
+  expect(parseBuzzLink(`${example}&draft=100%25+off`)).toMatchObject({
+    draft: "100% off",
+  });
+  // A name is matched after decoding, as URLSearchParams matches it.
+  expect(parseBuzzLink(`${example}&dr%61ft=hi`)).toMatchObject({
+    draft: "hi",
+  });
+  // A malformed parameter that is not the draft is still ignored.
+  expect(parseBuzzLink(`${example}&note=%ZZ&draft=hi`)).toMatchObject({
+    draft: "hi",
+  });
   // The channel forms carry everything in the path and still ignore a query.
   expect(parseBuzzLink("buzz://channel/general?draft=hi")).toEqual({
     format: "legacy",
@@ -544,6 +559,10 @@ it.each([
   ["a C1 control", "draft=a%C2%85b"],
   ["a bidirectional override", "draft=a%E2%80%AEb"],
   ["a bidirectional isolate", "draft=a%E2%81%A6b"],
+  ["truncated UTF-8", "draft=Price%20%E2%82"],
+  ["a malformed escape", "draft=a%ZZb"],
+  ["a lone percent sign", "draft=100%"],
+  ["repeated under an encoded name", "draft=a&dr%61ft=b"],
 ])("rejects a message link whose draft is %s", (_name, query) => {
   expect(parseBuzzLink(`${example}&${query}`)).toBeNull();
   expect(buzzLinkTarget(`${example}&${query}`, scope)).toBeNull();
