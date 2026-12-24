@@ -1203,6 +1203,22 @@ function ChannelWorkspace({
   );
   // Solo has no main tab workspace; its threads open beside the chat.
   const threadPane = solo ? ("side" as const) : undefined;
+  // A Solo thread has no reply box, so a link's draft has nowhere to go: the
+  // visit drops it and opens the message as the link without it would.
+  useLayoutEffect(() => {
+    const target = navigation?.target;
+    if (
+      !solo ||
+      !navigation ||
+      navigation.signal.aborted ||
+      target?.kind !== "conversation" ||
+      target.draft === undefined ||
+      target.channelId !== currentId
+    )
+      return;
+    const { draft: _draft, ...address } = target;
+    navigation.resolve(address);
+  }, [solo, navigation, currentId]);
   // Confirmations belong to this visit; a Solo conversation that leaves the
   // owner's view opens its nearest sidebar neighbor, or else a new draft,
   // rather than an empty page.

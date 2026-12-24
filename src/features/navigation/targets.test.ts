@@ -180,6 +180,11 @@ describe("open target boundary", () => {
   it("bounds a link draft to plain text and keeps it in the visit's identity", () => {
     const target = parseOpenTarget({ ...conversation, draft: "Hi\n\tthere" });
     expect(target.kind === "conversation" && target.draft).toBe("Hi\n\tthere");
+    // An emoji's joiner and selector stay; they draw one visible glyph.
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467} \u2764\uFE0F";
+    expect(parseOpenTarget({ ...conversation, draft: family })).toMatchObject({
+      draft: family,
+    });
     expect(targetKey(target)).not.toBe(targetKey(conversation));
     for (const draft of [
       null,
@@ -190,6 +195,10 @@ describe("open target boundary", () => {
       "a\u0000b",
       "a\u0085b",
       "a\u202eb",
+      // Text the reader can't see in the reply box.
+      "a\u200bb",
+      "a\u200eb",
+      "a\u{E0041}b",
     ])
       expect(() => parseOpenTarget({ ...conversation, draft })).toThrow();
     // A draft belongs to the thread of a named message.

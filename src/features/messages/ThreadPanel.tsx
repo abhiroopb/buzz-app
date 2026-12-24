@@ -1,6 +1,6 @@
 // biome-ignore-all lint/a11y/noNoninteractiveTabindex: The thread region supports keyboard scrolling and Escape.
 import { DialogBarMaterial } from "../../shared/design-system/ui/DialogBarMaterial";
-import { hostComposerProvenance } from "./mention-draft";
+import { hostComposerProvenance, mentionDraft } from "./mention-draft";
 import { useComposerScope } from "./composer-overlay";
 import { useSheetReady, useSheetReveal } from "./sheet-reveal";
 import { AgentConnectionSetup } from "../agents/AgentConnectionSetup";
@@ -121,6 +121,7 @@ import {
 } from "./reply-target";
 import type { PageNavigation } from "../navigation/service";
 import { applyLinkDraft } from "./link-draft";
+import { seedMentions } from "./remembered-mentions";
 import { messageViewKey } from "./view-key";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import { markThreadRoot } from "./missing-thread-roots";
@@ -228,6 +229,9 @@ export type ThreadPanelProps = {
 
 const THREAD_RECONNECTING =
   "Reconnecting. Thread refreshes when the connection is back.";
+
+/** The tags a link draft follows when the reply box would tag no one. */
+const NO_LINK_TAGS = mentionDraft("");
 
 /** Whether replies new to this snapshot can be counted as live arrivals. A
  * window holds the newest replies from its first read, and still holds them
@@ -2117,13 +2121,46 @@ function ThreadMessages({
       (snapshot.root?.id === messageId && snapshot.targetStatus === "ready"))
       ? snapshot.root
       : undefined;
-  // A link's draft fills this reply composer once its root is known.
-  // Subthreads open from panel tabs, never from a link.
+  // A link's draft fills this reply composer once its root is known, after
+  // the agents the empty box would tag itself, once their names are known (a
+  // complete agent list settles any still unnamed). Subthreads open from
+  // panel tabs, never from a link.
   const composerRootId = subthreadId ? undefined : composerRoot?.id;
+  const linkTags = useMemo(() => {
+    void profileGeneration;
+    // A thread that failed to read tags no one: there is nothing to wait for.
+    if (!threadSeed)
+      return snapshot.status === "error" ? NO_LINK_TAGS : undefined;
+    const profiles = session.profiles.snapshot();
+    const named = threadSeed.mentions.every(
+      (pubkey) =>
+        profiles.has(pubkey) ||
+        agentChoices.identities.some((agent) => agent.pubkey === pubkey),
+    );
+    return named || agentChoices.complete
+      ? seedMentions(session, threadSeed)
+      : undefined;
+  }, [session, threadSeed, snapshot.status, agentChoices, profileGeneration]);
   useLayoutEffect(() => {
-    if (navigation && composerRootId)
-      applyLinkDraft(navigation, scope, channelId, messageId, composerRootId);
-  }, [navigation, scope, channelId, messageId, composerRootId]);
+    if (navigation && composerRootId && linkTags)
+      applyLinkDraft(
+        navigation,
+        session,
+        scope,
+        channelId,
+        messageId,
+        composerRootId,
+        linkTags,
+      );
+  }, [
+    navigation,
+    session,
+    scope,
+    channelId,
+    messageId,
+    composerRootId,
+    linkTags,
+  ]);
   // A connection that can only read has a footer for a composer, no box.
   const { readingOnly } = useComposerWrites(
     session,

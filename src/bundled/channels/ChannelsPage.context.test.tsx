@@ -797,6 +797,12 @@ it("opens the thread for a link draft to a recent message without replies", asyn
   await act(flush);
   expect(h.writes).toEqual({ signed: 0, published: 0 });
   expect(resolved.at(-1)).not.toHaveProperty("draft");
+  // The address names the thread, so placing the message again without its
+  // draft keeps the reply box open, wherever threads open.
+  expect(resolved.at(-1)).toMatchObject({
+    messageId: root,
+    threadRootId: root,
+  });
   // Resolving the draft away keeps the thread open with the draft in it.
   expect(composerText()).toContain("Draft from a link");
 });

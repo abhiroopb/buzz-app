@@ -6,6 +6,7 @@ import {
 } from "../../bundled/docs/links";
 import { workingRoute } from "../../bundled/docs/working-route";
 import { relayOrigin } from "../communities/destination";
+import { invisibleCharacter } from "../../shared/visible-text";
 
 export type JsonValue =
   | null
@@ -169,15 +170,14 @@ const MAX_PARAMS = 16;
 const MAX_PARAM_LENGTH = 1024;
 const invalid = () => new Error("Invalid or unsupported navigation target");
 const MAX_LINK_DRAFT = 2000;
-/** A link draft: plain text of 1-2,000 UTF-16 code units. Tabs and line breaks
- * are allowed; other C0 and C1 controls and bidirectional overrides are not. */
+/** A link draft: plain text of 1-2,000 UTF-16 code units that a reader can
+ * see in full. Tabs, line breaks and emoji joiners are allowed; controls and
+ * invisible or formatting characters are not, so the reply box never holds
+ * text they can't read before they send it. */
 export function isLinkDraft(value: string) {
   return (
     value.length <= MAX_LINK_DRAFT &&
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: Rejecting them is the point.
-    /^[^\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+$/u.test(
-      value,
-    ) &&
+    invisibleCharacter(value, true) === undefined &&
     value.trim() !== ""
   );
 }
